@@ -1,6 +1,11 @@
 name: Tests
 
-on: [push, pull_request]
+# Pushes to main and every pull request. Branch pushes that already have a PR
+# are covered by the pull_request event, so they are not run twice.
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read

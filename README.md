@@ -1,5 +1,7 @@
 # mini-ai
 
+[![Tests](https://github.com/grrgrrg999/mini-ai/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/grrgrrg999/mini-ai/actions/workflows/tests.yml)
+
 A tiny command-line AI assistant powered by OpenRouter free models.
 Ask questions, hold a multi-turn conversation, translate between Chinese and
 English, and summarize text — all from your terminal, with no paid API key.
