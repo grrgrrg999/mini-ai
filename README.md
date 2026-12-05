@@ -142,6 +142,16 @@ Global options come before the command.
 - `--config` — config file to read instead of the default location.
 - `--show-config` — print the resolved settings and exit.
 
+## Tests
+
+The chat history rules (trimming, config/flag precedence, small-window
+recovery) are covered by `unittest` tests. They run against a local stub server,
+so they need no API key and no network:
+
+```bash
+python3 -m unittest
+```
+
 ## Requirements
 
 - Python 3.10+
@@ -212,4 +222,13 @@ API 密钥不是配置项，只从 `OPENROUTER_API_KEY` 读取，所以配置文
 
 ```bash
 python3 mini_ai.py --show-config
+```
+
+### 测试
+
+历史裁剪、配置优先级、小窗口重试等逻辑都有 unittest 覆盖，用本地 stub 服务
+代替真实接口，不需要密钥也不需要联网：
+
+```bash
+python3 -m unittest
 ```
