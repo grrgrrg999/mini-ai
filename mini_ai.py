@@ -8,11 +8,12 @@ Commands:
     summarize  Summarize text (pass it as an argument or pipe it in).
 
 Settings can come from an optional JSON config file instead of being typed on
-every run. The file holds the same two settings as the flags, "model" and
-"max_tokens", and lives at $XDG_CONFIG_HOME/mini-ai/config.json (default
-~/.config/mini-ai/config.json) unless --config says otherwise:
+every run. The file holds the same settings as the flags — "model",
+"max_tokens" and the chat history budget "max_history_tokens" — and lives at
+$XDG_CONFIG_HOME/mini-ai/config.json (default ~/.config/mini-ai/config.json)
+unless --config says otherwise:
 
-    {"model": "google/gemma-4-31b-it:free", "max_tokens": 512}
+    {"model": "google/gemma-4-31b-it:free", "max_history_tokens": 60000}
 
 Flags override the file, which overrides the built-in defaults. Run
 `python3 mini_ai.py --show-config` to see what is in effect.
@@ -51,8 +52,27 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful assistant. Answer in the same language as the user "
     "unless they ask for another language."
 )
-CONFIG_KEYS = ("model", "max_tokens")
+CONFIG_KEYS = ("model", "max_tokens", "max_history_tokens")
 CHAT_HELP = "/reset forget the conversation so far, /exit or /quit to leave, /help this list"
+
+# Chat history is trimmed to roughly this many tokens before every request, so
+# a long conversation cannot grow past the model's context window. 24k leaves
+# room for the reply in a 32k-context model; raise it for larger windows.
+HISTORY_TOKEN_BUDGET = 24_000
+
+# Phrases OpenRouter/upstream providers use when the context window is exceeded.
+CONTEXT_ERROR_HINTS = (
+    "context length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+)
+
+
+class ContextTooLarge(Exception):
+    """The request was longer than the model's context window."""
 
 
 def fail(message: str) -> None:
@@ -100,11 +120,12 @@ def load_config(path: pathlib.Path) -> dict:
     model = data.get("model")
     if model is not None and (not isinstance(model, str) or not model.strip()):
         fail(f'config file {path}: "model" must be a non-empty string')
-    max_tokens = data.get("max_tokens")
-    if max_tokens is not None and (
-        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
-    ):
-        fail(f'config file {path}: "max_tokens" must be a positive integer')
+    for key in ("max_tokens", "max_history_tokens"):
+        value = data.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        ):
+            fail(f'config file {path}: "{key}" must be a positive integer')
     for key in data:
         if key not in CONFIG_KEYS:
             print(f"warning: ignoring unknown key {key!r} in {path}", file=sys.stderr)
@@ -112,9 +133,35 @@ def load_config(path: pathlib.Path) -> dict:
     config = {}
     if model is not None:
         config["model"] = model.strip()
-    if max_tokens is not None:
-        config["max_tokens"] = max_tokens
+    for key in ("max_tokens", "max_history_tokens"):
+        if data.get(key) is not None:
+            config[key] = data[key]
     return config
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token count: ~4 ASCII characters or ~1 CJK character per token."""
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    return ascii_chars // 4 + (len(text) - ascii_chars)
+
+
+def trim_history(messages: list[dict], budget: int = HISTORY_TOKEN_BUDGET) -> int:
+    """Drop the oldest turns until the history fits the budget.
+
+    The system prompt and the newest turn are always kept. Returns how many
+    messages were dropped.
+    """
+    total = sum(estimate_tokens(message["content"]) for message in messages)
+    dropped = 0
+    while len(messages) > 2 and total > budget:
+        total -= estimate_tokens(messages[1]["content"])
+        del messages[1]  # oldest user message
+        dropped += 1
+        if len(messages) > 2 and messages[1]["role"] == "assistant":
+            total -= estimate_tokens(messages[1]["content"])
+            del messages[1]  # its reply
+            dropped += 1
+    return dropped
 
 
 def chat(messages: list[dict], model: str, max_tokens: int) -> str:
@@ -137,6 +184,10 @@ def chat(messages: list[dict], model: str, max_tokens: int) -> str:
             detail = (detail.get("error") or {}).get("message", "") or str(detail)
         except Exception:
             pass
+        if exc.code in (400, 413, 422) and any(
+            hint in detail.lower() for hint in CONTEXT_ERROR_HINTS
+        ):
+            raise ContextTooLarge(detail) from None
         if exc.code == 401:
             print(
                 "error: OpenRouter rejected the API key (401). "
@@ -167,6 +218,32 @@ def is_chinese(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
+def chat_turn(
+    messages: list[dict], model: str, max_tokens: int, budget: int
+) -> tuple[str, int]:
+    """Send the conversation; if the model's real context window is smaller
+    than our budget, drop the older turns and retry once.
+
+    Returns the reply and the history budget to use for the rest of the
+    session: the model's own limit was measured, so later turns are trimmed up
+    front instead of being rejected again.
+    """
+    try:
+        return chat(messages, model, max_tokens), budget
+    except ContextTooLarge:
+        if len(messages) <= 2:
+            raise
+        del messages[1:-1]  # keep the system prompt and the current turn
+        reply = chat(messages, model, max_tokens)
+        effective = sum(estimate_tokens(message["content"]) for message in messages)
+        print(
+            "(model's context is smaller than expected; dropped the older turns "
+            f"and keeping history under ~{effective} tokens from now on)",
+            file=sys.stderr,
+        )
+        return reply, effective
+
+
 def cmd_ask(args: argparse.Namespace) -> None:
     messages = [
         {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
@@ -178,6 +255,7 @@ def cmd_ask(args: argparse.Namespace) -> None:
 def cmd_chat(args: argparse.Namespace) -> None:
     """Interactive conversation; the message history is kept for the session."""
     messages = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}]
+    budget = args.max_history_tokens
     interactive = sys.stdin.isatty()
     if interactive:
         print("mini-ai chat — /help for commands, /exit to quit.", file=sys.stderr)
@@ -208,8 +286,24 @@ def cmd_chat(args: argparse.Namespace) -> None:
             continue
 
         messages.append({"role": "user", "content": line})
+        dropped = trim_history(messages, budget)
+        if dropped:
+            print(
+                f"(trimmed {dropped} old messages so the chat fits the context)",
+                file=sys.stderr,
+            )
         try:
-            reply = chat(messages, args.model, args.max_tokens)
+            reply, budget = chat_turn(messages, args.model, args.max_tokens, budget)
+        except ContextTooLarge:
+            messages.pop()  # a failed turn is not part of the history
+            if not interactive:
+                raise
+            print(
+                "error: this turn is too long for the model's context window. "
+                "Shorten it, or /reset and start over.",
+                file=sys.stderr,
+            )
+            continue
         except SystemExit:
             messages.pop()  # a failed turn is not part of the history
             if not interactive:
@@ -285,6 +379,13 @@ def main(argv: list[str] | None = None) -> None:
         help=f"Max reply length in tokens (default: from config file, else {DEFAULT_MAX_TOKENS})",
     )
     parser.add_argument(
+        "--max-history-tokens",
+        type=int,
+        default=None,
+        help="Chat history budget in tokens before the oldest turns are dropped "
+        f"(default: from config file, else {HISTORY_TOKEN_BUDGET})",
+    )
+    parser.add_argument(
         "--config",
         metavar="PATH",
         default=None,
@@ -340,14 +441,22 @@ def main(argv: list[str] | None = None) -> None:
         if args.max_tokens is not None
         else file_config.get("max_tokens", DEFAULT_MAX_TOKENS)
     )
+    max_history_tokens = (
+        args.max_history_tokens
+        if args.max_history_tokens is not None
+        else file_config.get("max_history_tokens", HISTORY_TOKEN_BUDGET)
+    )
     if max_tokens <= 0:
         parser.error("--max-tokens must be a positive integer")
+    if max_history_tokens <= 0:
+        parser.error("--max-history-tokens must be a positive integer")
 
     if args.show_config:
         state = "loaded" if config_path.exists() else "not found"
         print(f"config file: {config_path} ({state})")
         print(f"model: {model}")
         print(f"max_tokens: {max_tokens}")
+        print(f"max_history_tokens: {max_history_tokens}")
         return
 
     if not args.command:
@@ -357,7 +466,12 @@ def main(argv: list[str] | None = None) -> None:
         )
     args.model = model
     args.max_tokens = max_tokens
-    args.func(args)
+    args.max_history_tokens = max_history_tokens
+    try:
+        args.func(args)
+    except ContextTooLarge as exc:
+        detail = f": {exc}" if str(exc) else ""
+        fail(f"input is longer than the model's context window{detail}")
 
 
 if __name__ == "__main__":
