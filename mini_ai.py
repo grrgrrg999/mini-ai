@@ -3,15 +3,28 @@
 
 Commands:
     ask        Ask the AI a question.
+    chat       Hold a multi-turn conversation in your terminal.
     translate  Translate text between Chinese and English.
     summarize  Summarize text (pass it as an argument or pipe it in).
 
+Settings can come from an optional JSON config file instead of being typed on
+every run. The file holds the same two settings as the flags, "model" and
+"max_tokens", and lives at $XDG_CONFIG_HOME/mini-ai/config.json (default
+~/.config/mini-ai/config.json) unless --config says otherwise:
+
+    {"model": "google/gemma-4-31b-it:free", "max_tokens": 512}
+
+Flags override the file, which overrides the built-in defaults. Run
+`python3 mini_ai.py --show-config` to see what is in effect.
+
 The API key is read from the OPENROUTER_API_KEY environment variable and
-is never stored in this code. Get a free key at https://openrouter.ai/keys
+is never stored in this code or in the config file. Get a free key at
+https://openrouter.ai/keys
 
 Examples:
     export OPENROUTER_API_KEY="sk-or-v1-..."
     python3 mini_ai.py ask "What is the capital of France?"
+    python3 mini_ai.py chat
     python3 mini_ai.py translate "你好，世界"
     python3 mini_ai.py translate "Hello, world" --to zh
     echo "Long text..." | python3 mini_ai.py summarize
@@ -23,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import sys
 import urllib.error
 import urllib.request
@@ -30,8 +44,21 @@ import urllib.request
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 APP_URL = "https://github.com/grrgrrg999/mini-ai"
 
-# Free model (no charge on OpenRouter). Override with --model.
+# Free model (no charge on OpenRouter). Override with --model or the config file.
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+DEFAULT_MAX_TOKENS = 1024
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful assistant. Answer in the same language as the user "
+    "unless they ask for another language."
+)
+CONFIG_KEYS = ("model", "max_tokens")
+CHAT_HELP = "/reset forget the conversation so far, /exit or /quit to leave, /help this list"
+
+
+def fail(message: str) -> None:
+    """Print an error and exit with the same status as a bad argument."""
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def get_api_key() -> str:
@@ -46,6 +73,48 @@ def get_api_key() -> str:
         )
         raise SystemExit(2)
     return key
+
+
+def default_config_path() -> pathlib.Path:
+    """$XDG_CONFIG_HOME/mini-ai/config.json, else ~/.config/mini-ai/config.json."""
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    root = pathlib.Path(base).expanduser() if base else pathlib.Path.home() / ".config"
+    return root / "mini-ai" / "config.json"
+
+
+def load_config(path: pathlib.Path) -> dict:
+    """Read the optional config file; a missing file means no overrides."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        fail(f"cannot read config file {path}: {exc}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        fail(f"config file {path} is not valid JSON: {exc}")
+    if not isinstance(data, dict):
+        fail(f"config file {path} must contain a JSON object")
+
+    model = data.get("model")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        fail(f'config file {path}: "model" must be a non-empty string')
+    max_tokens = data.get("max_tokens")
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        fail(f'config file {path}: "max_tokens" must be a positive integer')
+    for key in data:
+        if key not in CONFIG_KEYS:
+            print(f"warning: ignoring unknown key {key!r} in {path}", file=sys.stderr)
+
+    config = {}
+    if model is not None:
+        config["model"] = model.strip()
+    if max_tokens is not None:
+        config["max_tokens"] = max_tokens
+    return config
 
 
 def chat(messages: list[dict], model: str, max_tokens: int) -> str:
@@ -100,14 +169,55 @@ def is_chinese(text: str) -> bool:
 
 def cmd_ask(args: argparse.Namespace) -> None:
     messages = [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. Answer in the same "
-            "language as the user unless they ask for another language.",
-        },
+        {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
         {"role": "user", "content": args.question},
     ]
     print(chat(messages, args.model, args.max_tokens))
+
+
+def cmd_chat(args: argparse.Namespace) -> None:
+    """Interactive conversation; the message history is kept for the session."""
+    messages = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}]
+    interactive = sys.stdin.isatty()
+    if interactive:
+        print("mini-ai chat — /help for commands, /exit to quit.", file=sys.stderr)
+    while True:
+        try:
+            line = input("you> ") if interactive else sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt):
+            if interactive:
+                print(file=sys.stderr)
+            break
+        if not interactive and not line:  # EOF on a pipe
+            break
+        line = line.strip()
+        if not line:
+            continue
+
+        if line.startswith("/"):
+            name = line[1:].strip().lower()
+            if name in ("exit", "quit"):
+                break
+            if name == "reset":
+                del messages[1:]  # keep the system prompt only
+                print("(history cleared)", file=sys.stderr)
+            elif name == "help":
+                print(CHAT_HELP, file=sys.stderr)
+            else:
+                print(f"unknown command /{name} — try /help", file=sys.stderr)
+            continue
+
+        messages.append({"role": "user", "content": line})
+        try:
+            reply = chat(messages, args.model, args.max_tokens)
+        except SystemExit:
+            messages.pop()  # a failed turn is not part of the history
+            if not interactive:
+                raise
+            print("(turn failed; conversation unchanged)", file=sys.stderr)
+            continue
+        messages.append({"role": "assistant", "content": reply})
+        print(f"ai> {reply}")
 
 
 def cmd_translate(args: argparse.Namespace) -> None:
@@ -160,24 +270,39 @@ def cmd_summarize(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="mini_ai.py",
-        description="A tiny command-line AI assistant (OpenRouter free models).",
+        description="A tiny command-line AI assistant (OpenRouter free models). "
+        "Options must come before the command.",
     )
     parser.add_argument(
         "--model",
-        default=DEFAULT_MODEL,
-        help=f"OpenRouter model id (default: {DEFAULT_MODEL})",
+        default=None,
+        help=f"OpenRouter model id (default: from config file, else {DEFAULT_MODEL})",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=1024,
-        help="Max reply length in tokens (default: 1024)",
+        default=None,
+        help=f"Max reply length in tokens (default: from config file, else {DEFAULT_MAX_TOKENS})",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--config",
+        metavar="PATH",
+        default=None,
+        help="Config file to read (default: $XDG_CONFIG_HOME/mini-ai/config.json).",
+    )
+    parser.add_argument(
+        "--show-config",
+        action="store_true",
+        help="Print the settings in effect and exit (no API call).",
+    )
+    sub = parser.add_subparsers(dest="command", metavar="command")
 
     p_ask = sub.add_parser("ask", help="Ask the AI a question.")
     p_ask.add_argument("question", help="The question to ask.")
     p_ask.set_defaults(func=cmd_ask)
+
+    p_chat = sub.add_parser("chat", help="Hold a multi-turn conversation.")
+    p_chat.set_defaults(func=cmd_chat)
 
     p_tr = sub.add_parser("translate", help="Translate Chinese <-> English.")
     p_tr.add_argument("text", help="Text to translate.")
@@ -199,6 +324,39 @@ def main(argv: list[str] | None = None) -> None:
     p_sum.set_defaults(func=cmd_summarize)
 
     args = parser.parse_args(argv)
+
+    config_path = (
+        pathlib.Path(args.config).expanduser() if args.config else default_config_path()
+    )
+    if args.config and not config_path.exists():
+        fail(f"config file {config_path} does not exist")
+    file_config = load_config(config_path)
+
+    model = (
+        args.model if args.model is not None else file_config.get("model", DEFAULT_MODEL)
+    )
+    max_tokens = (
+        args.max_tokens
+        if args.max_tokens is not None
+        else file_config.get("max_tokens", DEFAULT_MAX_TOKENS)
+    )
+    if max_tokens <= 0:
+        parser.error("--max-tokens must be a positive integer")
+
+    if args.show_config:
+        state = "loaded" if config_path.exists() else "not found"
+        print(f"config file: {config_path} ({state})")
+        print(f"model: {model}")
+        print(f"max_tokens: {max_tokens}")
+        return
+
+    if not args.command:
+        parser.error(
+            "no command given: choose ask, chat, translate or summarize "
+            "(--show-config prints the settings)"
+        )
+    args.model = model
+    args.max_tokens = max_tokens
     args.func(args)
 
 
